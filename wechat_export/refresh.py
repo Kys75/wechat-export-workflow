@@ -33,7 +33,12 @@ def signature(path):
     return result
 
 
-def refresh(cfg):
+def refresh(cfg, rescan=False):
+    if cfg.get("archive"):
+        from .archive import sync
+        return sync(cfg, rescan)
+    if rescan:
+        raise ValueError("Media rescan requires a configured archive")
     cfg = dict(cfg)
     source = cfg["source"].resolve()
     cfg["source"] = source

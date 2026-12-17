@@ -29,9 +29,12 @@ def load_config(filename):
         value = expand_user(cfg[name])
         cfg[name] = (path.parent / value).resolve() if not value.is_absolute() else value.resolve()
     cfg["timezone"] = ZoneInfo(cfg.get("timezone", "Asia/Shanghai"))
-    if cfg.get("attachments"):
-        value = expand_user(cfg["attachments"])
-        cfg["attachments"] = (path.parent / value).resolve() if not value.is_absolute() else value.resolve()
+    for name in ("attachments", "archive"):
+        if cfg.get(name):
+            value = expand_user(cfg[name])
+            cfg[name] = (path.parent / value).resolve() if not value.is_absolute() else value.resolve()
+    if cfg.get("archive") and any(overlaps(cfg["archive"], cfg[k]) for k in ("source", "keys", "decrypted", "exports")):
+        raise ValueError("Archive requires a dedicated directory")
     cfg.setdefault("database_globs", ["contact/contact.db", "message/message_*.db", "session/session.db"])
     cfg.setdefault("sqlcipher", "sqlcipher")
     for name in ("decrypted", "exports", "keys"):

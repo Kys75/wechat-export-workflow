@@ -4,13 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wechat-export-workflow"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local WeChat 4.x database export workflow for macOS"
 requires-python = ">=3.11"
 dependencies = ["zstandard>=0.22,<1"]
 
 [project.optional-dependencies]
-mcp = ["fastmcp>=2,<3"]
+mcp = ["fastmcp>=2.12,<3"]
+media = ["Pillow>=11", "pypdf>=6,<7", "python-docx>=1.1", "python-pptx>=1", "openpyxl>=3.1", "defusedxml>=0.7"]
 
 [project.scripts]
 wechat-export = "wechat_export.cli:main"

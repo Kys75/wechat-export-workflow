@@ -12,7 +12,8 @@ def main():
     parser.add_argument("--config", required=True)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("doctor")
-    commands.add_parser("refresh")
+    commands.add_parser("status")
+    commands.add_parser("refresh").add_argument("--rescan", action="store_true")
     scan = commands.add_parser("extract-keys")
     scan.add_argument("--pid", type=int, required=True)
     scan.add_argument("--raw", action="store_true", help="Also scan raw salt/key neighborhoods; slower")
@@ -21,7 +22,10 @@ def main():
     search = commands.add_parser("search")
     search.add_argument("keyword")
     search.add_argument("--limit", type=int, default=30)
+    for flag in ("chat", "start", "end", "sender", "kind"):
+        search.add_argument("--" + flag, default="")
     export = commands.add_parser("export")
+    export.add_argument("--media", action="store_true")
     choose = export.add_mutually_exclusive_group(required=True)
     choose.add_argument("--chat")
     choose.add_argument("--all", action="store_true")
@@ -41,8 +45,11 @@ def main():
         elif args.command == "extract-keys":
             from .keys import extract
             result = extract(cfg, args.pid, args.raw)
+        elif args.command == "status":
+            from .archive import status
+            result = status(cfg)
         elif args.command == "refresh":
-            result = refresh(cfg)
+            result = refresh(cfg, rescan=args.rescan)
         else:
             if getattr(args, "refresh", False):
                 refresh(cfg)
@@ -50,10 +57,10 @@ def main():
             if args.command == "list":
                 result = store.chats(args.keyword)
             elif args.command == "search":
-                result = store.search(args.keyword, args.limit)
+                result = store.search(args.keyword, args.limit, args.chat, args.start, args.end, args.sender, args.kind)
             else:
                 targets = list(store.locations) if args.all else [args.chat]
-                result = [store.export(chat, args.start, args.end, args.limit) for chat in targets]
+                result = [store.export(chat, args.start, args.end, args.limit, args.media) for chat in targets]
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except (Exception, KeyboardInterrupt) as exc:
         print(f"Error: {exc}", file=sys.stderr)

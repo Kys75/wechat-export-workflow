@@ -1,5 +1,10 @@
 import hashlib
 import json
+import os
+import shutil
+import tempfile
+import html
+from functools import cached_property
 import re
 import sqlite3
 import uuid
@@ -7,7 +12,8 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, time, timedelta
 from pathlib import Path
 
-from .config import write_private
+from .config import write_private, private_dir
+from .attachments import local_files, archived_path
 
 
 def connect(path):
@@ -83,16 +89,29 @@ def render_content(kind, text):
 class Store:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.dbs = sorted((cfg["decrypted"] / "message").glob("message_*.db"))
-        if not self.dbs:
+        self.temporary = {}
+        self.temp_cfg = None
+        self.archive = set()
+        self.cache = cfg["decrypted"]
+        self.report = {}
+        self.aliases = cfg.get("aliases", {})
+        if cfg.get("archive"):
+            from . import archive
+            self.report = archive.status(cfg).get("last_sync") or {"state": "unknown"}
+            self.archive = archive.allowed(cfg)
+            self.cache = archive.plain(cfg)
+        shards = {}
+        for base in (cfg["decrypted"], self.cache):
+            for path in (base / "message").glob("message_*.db"):
+                if re.fullmatch(r"message_\d+\.db", path.name):
+                    shards[path.name] = path
+        self.dbs = sorted(shards.values())
+        if not self.dbs and not self.archive:
             raise ValueError("No message databases; run refresh or configure decrypted")
         self.names = {}
-        self.attachments = {}
-        if cfg.get("attachments"):
-            for path in cfg["attachments"].rglob("*"):
-                if path.is_file() and not path.is_symlink():
-                    self.attachments.setdefault(path.name, []).append(str(path))
-        contact = cfg["decrypted"] / "contact" / "contact.db"
+        contact = self.cache / "contact" / "contact.db"
+        if not contact.is_file():
+            contact = cfg["decrypted"] / "contact" / "contact.db"
         if contact.is_file():
             with connect(contact) as db:
                 tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -110,19 +129,45 @@ class Store:
                     if table_name(user) in tables:
                         self.locations.setdefault(user, []).append(path)
 
+        if self.archive:
+            with connect(archive.archive_db(cfg)) as db:
+                for user, name in db.execute("SELECT chat,display_name FROM v_chats"):
+                    if user in self.archive:
+                        self.locations.setdefault(user, [])
+                        self.names[user] = name
+            for user in self.archive:
+                # ChatVault already indexes its own snapshots. Keep legacy-only shards.
+                self.locations[user] = [p for p in self.locations.get(user, []) if self.cache not in p.parents]
+
+    @cached_property
+    def attachments(self):
+        index = {}
+        root = self.cfg.get("attachments")
+        if root:
+            for path in root.rglob("*"):
+                if path.is_file() and not path.is_symlink() and root.resolve() in path.resolve().parents:
+                    index.setdefault(path.name, []).append(str(path))
+        return index
+
     def chats(self, keyword=""):
         result = []
+        stats = {}
+        if self.archive:
+            from .archive import archive_db
+            with connect(archive_db(self.cfg)) as db:
+                stats = {u: (n, t) for u, n, t in db.execute("SELECT chat,message_count,last_time FROM v_chats")}
         for user, paths in self.locations.items():
             name = self.names.get(user, user)
-            if keyword.casefold() not in (name + " " + user).casefold():
+            labels = [name, user] + [a for a, u in self.aliases.items() if u == user]
+            if not any(keyword.casefold() in label.casefold() for label in labels):
                 continue
-            latest, count = 0, 0
+            count, latest = stats.get(user, (0, 0))
             for path in paths:
                 with connect(path) as db:
                     n, stamp = db.execute(f"SELECT count(*),max(create_time) FROM [{table_name(user)}]").fetchone()
                     count += n
                     latest = max(latest, stamp or 0)
-            result.append({"username": user, "name": name, "count": count,
+            result.append({"username": user, "name": name, "count": count, "archived": user in self.archive,
                            "latest": datetime.fromtimestamp(latest, self.cfg["timezone"]).isoformat() if latest else None})
         return sorted(result, key=lambda c: c["latest"] or "", reverse=True)
 
@@ -130,17 +175,19 @@ class Store:
         if query in self.locations:
             return query
         exact = [u for u in self.locations if self.names.get(u, u).casefold() == query.casefold()]
+        exact.extend(u for alias, u in self.aliases.items() if alias.casefold() == query.casefold()
+                     and u in self.locations and u not in exact)
         candidates = exact or [c["username"] for c in self.chats(query)]
         if len(candidates) != 1:
             raise ValueError("Chat is missing or ambiguous; list chats and use an exact username")
         return candidates[0]
 
-    def messages(self, user, start="", end="", limit=0):
+    def messages(self, user, start="", end="", limit=0, keyword="", sender="", kind=""):
         if limit < 0:
             raise ValueError("limit must be nonnegative")
         begin = date_bound(start, self.cfg["timezone"])
         finish = date_bound(end, self.cfg["timezone"], end=True)
-        if begin is not None and finish is not None and begin > finish:
+        if begin is not None and finish is not None and (begin > finish or (begin == finish and len(end) == 10)):
             raise ValueError("start must precede end")
         # Date-only end includes the whole day; explicit timestamps are inclusive.
         where, params = [], []
@@ -151,58 +198,177 @@ class Store:
             where.append("m.create_time " + ("<" if len(end) == 10 else "<=") + " ?")
             params.append(finish)
         records = []
+        if user in self.archive:
+            from .archive import records as archived
+            upper = finish - 1 if finish and len(end) == 10 else finish
+            records.extend(archived(self.cfg, user, begin, upper, keyword))
         for path in self.locations[user]:
             with connect(path) as db:
-                query = (f"SELECT m.local_id,m.local_type,m.create_time,m.message_content,n.user_name "
+                cols = {r[1] for r in db.execute(f"PRAGMA table_info([{table_name(user)}])")}
+                sid = "m.server_id" if "server_id" in cols else "NULL"
+                query = (f"SELECT m.local_id,m.local_type,m.create_time,m.message_content,n.user_name,{sid} "
                          f"FROM [{table_name(user)}] m LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id")
                 if where:
                     query += " WHERE " + " AND ".join(where)
-                for ident, kind, stamp, raw, sender in db.execute(query, params):
+                for ident, msg_type, stamp, raw, author, server_id in db.execute(query, params):
                     prefix, content = decode(raw)
-                    sender = sender or prefix or "unknown"
-                    body = render_content(kind, content)
+                    author = author or prefix or "unknown"
+                    body = render_content(msg_type, content)
                     files = []
-                    if kind & 0xFFFFFFFF == 49:
+                    category = {1:"text", 3:"image", 34:"voice", 43:"video", 47:"sticker",
+                                10000:"system", 10002:"recall"}.get(msg_type & 0xFFFFFFFF, "other")
+                    if msg_type & 0xFFFFFFFF == 49:
                         try:
                             node = ET.fromstring(content)
                             title = node.findtext(".//title", default="")
-                            if kind >> 32 == 6 or node.findtext(".//type") == "6":
-                                files = self.attachments.get(title, [])
+                            if msg_type >> 32 == 6 or node.findtext(".//type") == "6":
+                                category = "file"
+                                files = local_files(self.attachments, title, node.findtext(".//totallen") or "",
+                                                    node.findtext(".//md5") or "")
                                 if len(files) == 1:
                                     body += " [local file] " + files[0]
                                 elif files:
                                     body += f" [ambiguous: {len(files)} local files; see JSON candidates]"
+                            else:
+                                category = "quote" if msg_type >> 32 == 57 or node.findtext(".//type") == "57" else "link"
                         except ET.ParseError:
                             pass
                     records.append({"id": ident, "shard": path.name, "timestamp": stamp,
-                                    "sender": self.names.get(sender, sender), "sender_id": sender,
-                                    "type": kind, "content": body, "original_content": content,
+                                    "sender": self.names.get(author, author), "sender_id": author,
+                                    "server_id": str(server_id or ""), "kind": category,
+                                    "key": f"{path.name}:{ident}", "source": "legacy_cache" if self.archive and
+                                    self.cache not in path.parents else "snapshot",
+                                    "type": msg_type, "content": body, "original_content": content,
                                     "attachment_candidates": files})
-        records.sort(key=lambda r: (r["timestamp"] or 0, r["shard"], r["id"]))
-        return records[-limit:] if limit else records
+        seen, result = set(), []
+        for row in records:
+            sid = row["server_id"]
+            if sid and sid in seen:
+                continue
+            if sid:
+                seen.add(sid)
+            if sender and sender.casefold() not in (row["sender"].casefold(), row["sender_id"].casefold()):
+                continue
+            if kind and row["kind"] != kind:
+                continue
+            if keyword and keyword.casefold() not in row["content"].casefold():
+                continue
+            result.append(row)
+        result.sort(key=lambda r: (r["timestamp"] or 0, r["shard"], r["id"] or 0))
+        return result[-limit:] if limit else result
 
-    def search(self, keyword, limit=30):
+    def search(self, keyword, limit=30, chat="", start="", end="", sender="", kind=""):
         if not keyword or limit < 1:
             raise ValueError("keyword must be nonempty and limit positive")
         hits = []
-        for user in self.locations:
-            for row in self.messages(user):
-                if keyword.casefold() in row["content"].casefold():
-                    hits.append({"chat": user, **row})
+        for user in ([self.resolve(chat)] if chat else self.locations):
+            for row in self.messages(user, start, end, limit, keyword, sender, kind):
+                hits.append({"chat": user, **row})
         return sorted(hits, key=lambda r: r["timestamp"] or 0, reverse=True)[:limit]
 
-    def export(self, chat, start="", end="", limit=0):
+    def lookup(self, user, key):
+        if key.startswith("vault:") and user in self.archive:
+            from .archive import archive_db
+            with connect(archive_db(self.cfg)) as db:
+                match = db.execute("SELECT time FROM v_messages WHERE chat=? AND id=?", (user, int(key[6:]))).fetchone()
+            if not match:
+                raise ValueError("No attachment for this chat")
+            stamp = datetime.fromtimestamp(match[0], self.cfg["timezone"]).isoformat()
+            rows = self.messages(user, stamp, stamp)
+        else:
+            rows = self.messages(user)
+        for row in rows:
+            if row["key"] == key:
+                return row
+        raise ValueError("Message not found in this chat")
+
+    def stage_media(self, user, rows, workspace):
+        if self.archive and user not in self.archive:
+            from .archive import temporary_media
+            self.temporary = temporary_media(self.cfg, user, rows, workspace)
+            self.temp_cfg = dict(self.cfg, archive=(Path(workspace) / "transient").resolve())
+
+    def files(self, user, row):
+        if self.temporary.get(row["key"]):
+            return self.temporary[row["key"]]
+        if "archive_id" in row:
+            from .archive import assets
+            items = assets(self.cfg, user, row)
+            if row["kind"] == "file" and not any(i["status"] == "stored" for i in items):
+                try:
+                    node = ET.fromstring(row["original_content"])
+                except ET.ParseError:
+                    return items
+                title = node.findtext(".//title") or ""
+                row["attachment_candidates"] = local_files(
+                    self.attachments, title, node.findtext(".//totallen") or "", node.findtext(".//md5") or "")
+                if not row["attachment_candidates"]:
+                    return items or [{"role": "file", "status": "missing", "filename": title}]
+            elif items:
+                return items
+        if row["kind"] not in ("image", "file", "video", "voice", "sticker"):
+            return []
+        if row["source"] == "snapshot" and self.archive and row["kind"] in ("image", "voice", "video") and not self.temp_cfg:
+            return [{"role": row["kind"], "status": "on_demand"}]
+        paths = row["attachment_candidates"]
+        state = "ambiguous" if len(paths) > 1 else "local" if paths else "unavailable"
+        return [{"role": row["kind"], "status": state, "filename": Path(paths[0]).name if paths else ""}]
+
+    def file_path(self, row, item):
+        if item["status"] == "stored":
+            return archived_path(self.cfg if "archive_id" in row else self.temp_cfg, item)
+        if item["status"] == "local":
+            path = Path(row["attachment_candidates"][0])
+            if not path.is_symlink() and self.cfg["attachments"].resolve() in path.resolve().parents:
+                return path
+        raise ValueError("Attachment is unavailable, ambiguous or missing")
+
+    def export(self, chat, start="", end="", limit=0, media=False):
         user = self.resolve(chat)
         records = self.messages(user, start, end, limit)
-        lines = ["# " + self.names.get(user, user), "", f"Messages: {len(records)}",
+        lines = ["# " + escape(self.names.get(user, user)), "", f"Messages: {len(records)}",
                  "Timezone: " + str(self.cfg["timezone"]), ""]
-        for row in records:
-            stamp = datetime.fromtimestamp(row["timestamp"], self.cfg["timezone"]).isoformat() if row["timestamp"] is not None else "unknown-time"
-            lines += [f"## {stamp} | {row['sender']}", "", *["> " + line for line in row["content"].splitlines()], ""]
-        stem = table_name(user) + "_" + uuid.uuid4().hex[:12]
-        markdown = self.cfg["exports"] / (stem + ".md")
-        raw_json = self.cfg["exports"] / (stem + ".json")
-        write_private(markdown, "\n".join(lines))
-        write_private(raw_json, json.dumps({"chat": user, "start": start, "end": end, "messages": records}, ensure_ascii=False, indent=2))
-        return {"count": len(records), "markdown": str(markdown), "json": str(raw_json),
-                "latest": records[-1]["timestamp"] if records else None}
+        if self.report.get("state") in ("partial", "unknown", "failed"):
+            lines.extend(["**Incomplete coverage. Check status before inferring missing history.**", ""])
+        root = private_dir(self.cfg["exports"])
+        span = "_".join(re.sub(r"\D", "", s) or "open" for s in (start, end))
+        stem = table_name(user) + "_" + span + "_" + uuid.uuid4().hex[:12]
+        dest = root / stem
+        copied = 0
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            staging = private_dir(Path(tmp) / "export")
+            if media:
+                self.stage_media(user, records, tmp)
+            for row in records:
+                stamp = datetime.fromtimestamp(row["timestamp"], self.cfg["timezone"]).isoformat()
+                lines += [f"## {stamp} | {escape(row['sender'])}", "",
+                          *["> " + escape(line) for line in row["content"].splitlines()], ""]
+                if not media:
+                    continue
+                row["attachments"] = self.files(user, row)
+                for item in row["attachments"]:
+                    if item["status"] not in ("stored", "local"):
+                        lines.extend([f"[{item['role']} · {item['status']}]", ""])
+                        continue
+                    source = self.file_path(row, item)
+                    copied += 1
+                    ext = source.suffix.lower()
+                    ext = ext if re.fullmatch(r"\.[a-z0-9]{1,10}", ext) else ".bin"
+                    rel = f"media/{copied:05d}{ext}"
+                    private_dir(staging / "media")
+                    shutil.copyfile(source, staging / rel)
+                    os.chmod(staging / rel, 0o600)
+                    item["exported"] = rel
+                    image = item["role"] in ("image", "thumb") and ext in (".jpg", ".png", ".jpeg", ".webp", ".gif")
+                    lines.extend([("!" if image else "") + f"[{item['role']}]({rel})", ""])
+            write_private(staging / "messages.md", "\n".join(lines))
+            write_private(staging / "messages.json", json.dumps(
+                {"chat": user, "start": start, "end": end, "sync": self.report, "messages": records},
+                ensure_ascii=False, indent=2))
+            staging.rename(dest)
+        return {"count": len(records), "markdown": str(dest / "messages.md"), "json": str(dest / "messages.json"),
+                "copied": copied, "sync": self.report, "latest": records[-1]["timestamp"] if records else None}
+
+
+def escape(value):
+    return re.sub(r"([\\!\[\]\x60*_])", r"\\\1", html.escape(value, quote=False))

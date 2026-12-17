@@ -8,7 +8,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install '.[mcp]'
+      - run: python -m pip install '.[mcp,media]'
       - run: python -m unittest discover -s tests -v
   sqlcipher-roundtrip:
     runs-on: macos-latest
@@ -18,5 +18,5 @@ jobs:
         with:
           python-version: '3.12'
       - run: brew install sqlcipher
-      - run: python -m pip install '.[mcp]'
+      - run: python -m pip install '.[mcp,media]'
       - run: python -m unittest discover -s tests -v

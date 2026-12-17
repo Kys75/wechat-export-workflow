@@ -4,7 +4,7 @@
 
 将 macOS 微信 4.x 本地聊天数据库转为 Markdown 和 JSON，并通过 stdio MCP 让 Agent 查询。仓库只包含程序、配置模板和现场生成的虚构测试数据，不包含任何真实账户、密钥、聊天或导出文件。
 
-支持：明确选择账户、可选 LLDB 提钥、复制快照后 SQLCipher 解密、所有消息分片合并、群聊发送者与引用关系、日期筛选、全部会话导出、压缩消息搜索、已下载文件定位。图片、视频、语音保留占位符；没有解码媒体本体。
+支持：明确选择账户、可选 LLDB 提钥、复制快照后 SQLCipher 解密、所有消息分片合并、群聊发送者与引用关系、日期筛选、全部会话导出、压缩消息搜索、已下载文件定位。默认读取文字与媒体标记。可选 [ChatVault 归档和附件阅读](docs/archive.md) 支持图片、文档、定向增量同步、全文检索和加密备份。
 
 ## 版本前提：什么时候需要降级微信
 
@@ -26,7 +26,7 @@
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install '.[mcp]'
+.venv/bin/python -m pip install '.[mcp,media]'
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
@@ -88,6 +88,8 @@ PYTHONPATH="$(lldb -P)" .venv/bin/python -m wechat_export --config config.local.
 
 ## 刷新并导出
 
+以下为标准快照模式。已配置归档时按[归档说明](docs/archive.md)检查分片状态和备份。
+
 安装 SQLCipher 4（macOS 常用 `brew install sqlcipher`）。提钥时需要微信运行；**提钥后退出微信，再刷新最稳妥**。运行中刷新会检查复制前后的文件状态，发现写入或新增分片就失败，提示退出微信重试。客户端处于登录态并不代表所有云端历史已下载到本机。
 
 ```sh
@@ -100,7 +102,7 @@ PYTHONPATH="$(lldb -P)" .venv/bin/python -m wechat_export --config config.local.
 
 list 输出显示名、准确 username、实际消息数与最后消息时间。只有唯一匹配才会导出；重名时使用准确 username。日期结束包含当天；精确时间结束包含该秒；时区以配置为准。`--limit N` 取筛选后的最近 N 条，省略则全部。`export --refresh` 可先刷新再导出，失败不会继续导出旧数据。
 
-每次导出生成不重名的 `.md` 和 `.json`，JSON 保存解压原文/XML、发送者、消息类型、分片与附件候选位置。Markdown 用引用块展示消息。媒体仍是占位符；附件匹配只是查找原名，多个同名文件会列出全部候选，不自动选择。聊天内容属于不可信输入，渲染 Markdown 时应禁用原始 HTML 和外部资源自动加载。
+每次导出生成不重名的 `.md` 和 `.json`，JSON 保存解压原文/XML、发送者、消息类型、分片与附件候选位置。Markdown 用引用块展示消息。本地附件按原名和可用的大小、摘要核对。剩余多份候选时不自动选择。带上 `--media` 可导出可用的媒体。聊天内容属于不可信输入，渲染 Markdown 时应禁用原始 HTML 和外部资源自动加载。
 
 刷新只打开源文件的副本；整个选中集合解密并通过完整性检查后才替换上次快照。错误不显示含密钥的底层 SQL，不会把部分成功说成成功。仅工具自行创建、带管理标记的目录允许替换。遇到 `.refresh.lock` 时先确认另一刷新进程已退出，再手动移除锁；不要与运行中的刷新并行删除它。
 
@@ -129,12 +131,12 @@ list 输出显示名、准确 username、实际消息数与最后消息时间。
 codex mcp add wechat-export -- /ABSOLUTE/REPO/.venv/bin/python -m wechat_export.mcp_server --config /ABSOLUTE/LOCAL/config.local.json
 ```
 
-可用工具：`list_chats(keyword)`、`search_messages(keyword, limit)`、`refresh()`、`export_conversation(chat, start, end, limit, refresh, include_text)`。默认导出只返回路径/计数；`include_text=true` 明确请求把正文交给客户端，上限 120000 字符并标记截断，完整内容始终在本地文件。**MCP 客户端若使用云端模型，工具返回的内容可能被该客户端发送给模型服务商**；请按你的隐私需求选择本地模型或仅使用 CLI。
+八个 MCP 工具包括 `list_chats`、`search_messages`、`refresh`、`export_conversation`、`status`、`get_messages`、`list_attachments` 和 `get_attachment`。默认导出只返回路径/计数；`include_text=true` 明确请求把正文交给客户端，上限 120000 字符并标记截断，完整内容始终在本地文件。**MCP 客户端若使用云端模型，工具返回的内容可能被该客户端发送给模型服务商**；请按你的隐私需求选择本地模型或仅使用 CLI。
 
 ## 兼容性与已知边界
 
 - 目标为 macOS 微信 4.x 的 `Name2Id`、`Msg_<MD5(username)>`、`real_sender_id` 数据结构和 SQLCipher 4（4096 字节页）；不适用于 QQ、微信 3.x、手机或任意 Windows 数据库。
-- 不自动下载云端历史，不保证已撤回、已删除或未同步内容可恢复。消息计数反映本地分片行数；不同分片中重复的历史行保留，避免误删合法同文消息。
+- 不自动下载云端历史，不保证已撤回、已删除或未同步内容可恢复。会话列表的计数为分片行数。导出按会话内的非零服务端 ID 去重，缺少可靠 ID 的行保留。
 - 全库搜索会解压全部消息；大账户可能较慢。损坏压缩数据会报错，不会悄悄变为空文本。
 - 首次真实使用须核对你所用微信版本、会话最后时间、消息数量和引用作者。空导出不等于未发生聊天；先看刷新状态和本地同步情况。
 - 仓库代码不发起网络请求；安装依赖和 MCP 客户端各有自己的网络行为。不要把本地输出添加进 Git，即使仓库是 private。

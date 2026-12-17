@@ -102,6 +102,50 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(len(record["attachment_candidates"]), 2)
         self.assertIn("ambiguous", record["content"])
 
+    def test_search_filters_and_same_day_files(self):
+        store = Store(self.cfg)
+        self.assertEqual(len(store.search("needle", sender="Demo Author", kind="text", chat=self.chat)), 1)
+        self.assertFalse(store.search("needle", end="2025-01-02 00:00:00"))
+        self.assertFalse(store.search("needle", sender="other"))
+        a = store.export(self.chat, end="2025-01-02 00:00:00")
+        b = store.export(self.chat, start="2025-01-02 00:00:01")
+        self.assertNotEqual(a["markdown"], b["markdown"])
+        self.assertIn("ordinary text", Path(a["markdown"]).read_text())
+        self.assertIn("compressed needle", Path(b["markdown"]).read_text())
+
+    def test_alias_and_dedup(self):
+        self.cfg["aliases"] = {"old title": self.chat}
+        store = Store(self.cfg)
+        self.assertEqual(store.resolve("old title"), self.chat)
+        store.names["other"] = "Demo Room"
+        store.locations["other"] = []
+        with self.assertRaises(ValueError):
+            store.resolve("Demo Room")
+        for path in store.dbs:
+            with sqlite3.connect(path) as db:
+                db.execute(f"ALTER TABLE [{table_name(self.chat)}] ADD COLUMN server_id INTEGER DEFAULT 22")
+        self.assertEqual(len(store.messages(self.chat)), 1)
+
+    def test_context_and_text_attachment(self):
+        from fastmcp import Client
+        from wechat_export.mcp_server import build_server
+        root = self.root / "files"
+        root.mkdir()
+        (root / "demo.txt").write_text("synthetic document")
+        self.cfg["attachments"] = root
+        self.add_message((6 << 32) | 49, "<msg><appmsg><title>demo.txt</title></appmsg></msg>")
+
+        async def call():
+            async with Client(build_server(self.cfg)) as client:
+                res = await client.call_tool("list_attachments", {"chat": self.chat})
+                key = res.data["items"][0]["key"]
+                result = await client.call_tool("get_attachment", {"chat": self.chat, "key": key,
+                                                                   "include_content": True})
+                self.assertIn("synthetic document", result.content[0].text)
+                ctx = await client.call_tool("get_messages", {"chat": self.chat, "around": key, "context": 1})
+                self.assertEqual(len(ctx.data["messages"]), 2)
+        asyncio.run(call())
+
     def test_failed_refresh_keeps_previous_snapshot(self):
         self.cfg["source"].mkdir()
         path = self.cfg["source"] / "message/message_0.db"
@@ -144,7 +188,8 @@ class WorkflowTest(unittest.TestCase):
         async def run():
             async with Client(build_server(self.cfg)) as client:
                 names = {tool.name for tool in await client.list_tools()}
-                self.assertEqual(names, {"list_chats", "search_messages", "refresh", "export_conversation"})
+                self.assertEqual(names, {"list_chats", "search_messages", "refresh", "export_conversation",
+                                         "get_messages", "status", "list_attachments", "get_attachment"})
                 result = await client.call_tool("export_conversation", {"chat": self.chat})
                 self.assertFalse(result.is_error)
                 self.assertIn('"count":2', result.content[0].text.replace(" ", ""))
