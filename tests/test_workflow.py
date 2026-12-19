@@ -163,6 +163,23 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(report["interface"]["expected_tool_count"], 8)
         self.assertTrue(report["warnings"])
 
+    def test_compressed_group_file_prefix_preserves_original_and_matches_cache(self):
+        root = self.root / "files"
+        root.mkdir()
+        self.cfg["attachments"] = root
+        xml = "demo-sender:\n<msg><appmsg><title>demo.txt</title><type>6</type></appmsg></msg>"
+        self.add_message((6 << 32) | 49, zstandard.ZstdCompressor().compress(xml.encode()))
+        (root / "demo.txt").write_text("example")
+        store = Store(self.cfg)
+        row = store.messages(self.chat)[-1]
+        self.assertEqual(row["original_content"], xml)
+        self.assertEqual(row["kind"], "file")
+        self.assertEqual(store.files(self.chat, row)[0]["status"], "local")
+        row.update(source="archive", archive_id=10, attachment_candidates=[])
+        with patch("wechat_export.archive.assets", return_value=[{"role": "file", "status": "missing"}]):
+            self.assertEqual(store.files(self.chat, row)[0]["status"], "local")
+        self.assertEqual(row["original_content"], xml)
+
     def test_empty_search_and_export_preserve_coverage_warning(self):
         from fastmcp import Client
         from wechat_export.mcp_server import build_server

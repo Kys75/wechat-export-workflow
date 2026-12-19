@@ -73,13 +73,18 @@ def decode(raw):
     return sender, data.decode("utf-8", errors="replace")
 
 
+def app_xml(text):
+    # Some group senders are inside the compressed payload. Parse a copy.
+    return ET.fromstring(re.sub(r"^[A-Za-z0-9_@.-]+:\r?\n(?=\s*<)", "", text))
+
+
 def render_content(kind, text):
     real, subtype = kind & 0xFFFFFFFF, kind >> 32
     if real == 1:
         return text
     if real == 49:
         try:
-            node = ET.fromstring(text)
+            node = app_xml(text)
         except ET.ParseError:
             return "[app message: unreadable XML] " + text
         def tag(name):
@@ -242,7 +247,7 @@ class Store:
                                 10000:"system", 10002:"recall"}.get(msg_type & 0xFFFFFFFF, "other")
                     if msg_type & 0xFFFFFFFF == 49:
                         try:
-                            node = ET.fromstring(content)
+                            node = app_xml(content)
                             title = node.findtext(".//title", default="")
                             if msg_type >> 32 == 6 or node.findtext(".//type") == "6":
                                 category = "file"
@@ -330,7 +335,7 @@ class Store:
             items = assets(self.cfg, user, row)
             if row["kind"] == "file" and not any(i["status"] == "stored" for i in items):
                 try:
-                    node = ET.fromstring(row["original_content"])
+                    node = app_xml(row["original_content"])
                 except ET.ParseError:
                     return items or [{"role": "file", "status": "missing"}]
                 title = node.findtext(".//title") or ""
