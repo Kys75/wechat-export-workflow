@@ -11,7 +11,16 @@ def main():
     parser = argparse.ArgumentParser(description="Local WeChat export; no network services")
     parser.add_argument("--config", required=True)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("doctor")
+    doctor = commands.add_parser("doctor")
+    doctor.add_argument("--verify-media", action="store_true")
+    doctor.add_argument("--mcp", action="store_true", help="Probe a fresh stdio connection")
+    smoke = commands.add_parser("smoke", help="Check a selected group and time range without printing chat content")
+    for flag in ("chat", "start", "end"):
+        smoke.add_argument("--" + flag, required=True)
+    smoke.add_argument("--refresh", action="store_true")
+    call = commands.add_parser("read", help="Use a fresh MCP connection when a client has a stale tool list")
+    call.add_argument("tool", choices=["status", "get_messages", "list_attachments", "get_attachment"])
+    call.add_argument("arguments", nargs="?", default="{}", help="Tool arguments as JSON")
     commands.add_parser("status")
     commands.add_parser("refresh").add_argument("--rescan", action="store_true")
     scan = commands.add_parser("extract-keys")
@@ -36,12 +45,24 @@ def main():
     args = parser.parse_args()
     try:
         cfg = load_config(args.config)
-        if args.command == "doctor":
+        if args.command in ("smoke", "read"):
+            import asyncio
+            from .probe import probe
+            result = asyncio.run(probe(args, cfg))
+        elif args.command == "doctor":
             import shutil
             result = {"source_exists": cfg["source"].is_dir(), "keys_exist": cfg["keys"].is_file(),
                       "decrypted_exists": cfg["decrypted"].is_dir(),
                       "sqlcipher_available": bool(shutil.which(cfg["sqlcipher"])),
                       "timezone": str(cfg["timezone"])}
+            from .archive import status
+            report = status(cfg, verify=args.verify_media)
+            result["interface"] = report["interface"]
+            result["archive"] = {k: v for k, v in report.items() if k not in ("interface", "archive")}
+            if args.mcp:
+                import asyncio
+                from .probe import probe
+                result["connection"] = asyncio.run(probe(args, cfg))
         elif args.command == "extract-keys":
             from .keys import extract
             result = extract(cfg, args.pid, args.raw)
@@ -58,10 +79,14 @@ def main():
                 result = store.chats(args.keyword)
             elif args.command == "search":
                 result = store.search(args.keyword, args.limit, args.chat, args.start, args.end, args.sender, args.kind)
+                for warning in store.report["warnings"]:
+                    print(warning, file=sys.stderr)
             else:
                 targets = list(store.locations) if args.all else [args.chat]
                 result = [store.export(chat, args.start, args.end, args.limit, args.media) for chat in targets]
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.command == "doctor" and args.verify_media and report["media"]["verification"]["invalid"]:
+            return 1
     except (Exception, KeyboardInterrupt) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

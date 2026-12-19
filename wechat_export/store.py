@@ -16,6 +16,26 @@ from .config import write_private, private_dir
 from .attachments import local_files, archived_path
 
 
+ATTACHMENT_STATUS_REASONS = {
+    "stored": "已登记归档，读取时校验 SHA-256",
+    "local": "来自本地微信文件缓存",
+    "missing": "归档时未找到原件，无法判断是否已过期或下载失败",
+    "pending": "等待本地媒体处理，可能缺少解码条件",
+    "expired": "来源明确报告文件已过期",
+    "download_failed": "来源明确报告下载失败",
+    "not_cached": "本地文件缓存中未找到匹配的原件",
+    "invalid": "归档文件缺失或未通过完整性校验",
+    "unavailable": "当前消息没有可定位的本地附件",
+    "ambiguous": "找到多个候选文件，未自动选择以避免读错文件",
+    "on_demand": "媒体来自快照，读取时需要按会话创建临时媒体库",
+    "use media export for the local file": "需要带 media=true 导出后读取本地媒体文件",
+}
+
+
+def attachment_status_reason(status):
+    return ATTACHMENT_STATUS_REASONS.get(status, "附件状态由本地归档引擎返回")
+
+
 def connect(path):
     return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
 
@@ -93,19 +113,22 @@ class Store:
         self.temp_cfg = None
         self.archive = set()
         self.cache = cfg["decrypted"]
-        self.report = {}
+        from . import archive
+        self.report = archive.sync_report(cfg)
         self.aliases = cfg.get("aliases", {})
         if cfg.get("archive"):
-            from . import archive
-            self.report = archive.status(cfg).get("last_sync") or {"state": "unknown"}
+            archive.check_scope(cfg)
             self.archive = archive.allowed(cfg)
             self.cache = archive.plain(cfg)
-        shards = {}
-        for base in (cfg["decrypted"], self.cache):
-            for path in (base / "message").glob("message_*.db"):
-                if re.fullmatch(r"message_\d+\.db", path.name):
-                    shards[path.name] = path
+        shards = archive._shards(cfg["decrypted"])
+        if self.archive:
+            shards.update(archive._shards(self.cache))
         self.dbs = sorted(shards.values())
+        if self.archive:
+            current = {p.name for p in self.dbs if self.cache in p.parents}
+            if self.report["state"] == "ok" and (set(shards) != current or
+                    set(self.report.get("snapshot_shards", [])) != current or not current):
+                self.report.update(state="partial", warnings=[archive.COVERAGE_WARNING])
         if not self.dbs and not self.archive:
             raise ValueError("No message databases; run refresh or configure decrypted")
         self.names = {}
@@ -289,6 +312,17 @@ class Store:
             self.temp_cfg = dict(self.cfg, archive=(Path(workspace) / "transient").resolve())
 
     def files(self, user, row):
+        items = self._files(user, row)
+        for item in items:
+            reason = item["status"]
+            if (row["kind"] == "file" and reason in ("missing", "unavailable")
+                    and self.cfg.get("attachments") and self.cfg["attachments"].is_dir()
+                    and (row["source"] != "archive" or row.get("file_checked"))):
+                reason = "not_cached"
+            item.update(reason=reason, status_reason=attachment_status_reason(reason))
+        return items
+
+    def _files(self, user, row):
         if self.temporary.get(row["key"]):
             return self.temporary[row["key"]]
         if "archive_id" in row:
@@ -298,8 +332,9 @@ class Store:
                 try:
                     node = ET.fromstring(row["original_content"])
                 except ET.ParseError:
-                    return items
+                    return items or [{"role": "file", "status": "missing"}]
                 title = node.findtext(".//title") or ""
+                row["file_checked"] = bool(title)
                 row["attachment_candidates"] = local_files(
                     self.attachments, title, node.findtext(".//totallen") or "", node.findtext(".//md5") or "")
                 if not row["attachment_candidates"]:
@@ -330,6 +365,8 @@ class Store:
                  "Timezone: " + str(self.cfg["timezone"]), ""]
         if self.report.get("state") in ("partial", "unknown", "failed"):
             lines.extend(["**Incomplete coverage. Check status before inferring missing history.**", ""])
+            for warning in self.report["warnings"]:
+                lines.extend(["> " + escape(warning), ""])
         root = private_dir(self.cfg["exports"])
         span = "_".join(re.sub(r"\D", "", s) or "open" for s in (start, end))
         stem = table_name(user) + "_" + span + "_" + uuid.uuid4().hex[:12]
@@ -348,7 +385,7 @@ class Store:
                 row["attachments"] = self.files(user, row)
                 for item in row["attachments"]:
                     if item["status"] not in ("stored", "local"):
-                        lines.extend([f"[{item['role']} · {item['status']}]", ""])
+                        lines.extend([f"[{item['role']} · {item['status']}] " + item["status_reason"], ""])
                         continue
                     source = self.file_path(row, item)
                     copied += 1

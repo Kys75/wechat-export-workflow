@@ -57,7 +57,7 @@ cp config.example.json config.local.json
 .venv/bin/wechat-export --config config.local.json doctor
 ```
 
-`doctor` 只输出配置项存在与否，不打印账户路径或密钥。已有解密数据库也可直接填到 `decrypted` 后使用 list/export；它不会被 refresh 覆盖，刷新时应改为一个新的工具管理路径。
+`doctor` 检查配置、同步状态与分片覆盖，默认不输出账户路径、消息内容或密钥。归档模式可用 `doctor --verify-media` 校验文件，用 `doctor --mcp` 验证新连接上的工具清单和状态。已有解密数据库也可直接填到 `decrypted` 后使用 list/export；它不会被 refresh 覆盖，刷新时应改为一个新的工具管理路径。
 
 ## 获取密钥：两条入口
 
@@ -131,7 +131,7 @@ list 输出显示名、准确 username、实际消息数与最后消息时间。
 codex mcp add wechat-export -- /ABSOLUTE/REPO/.venv/bin/python -m wechat_export.mcp_server --config /ABSOLUTE/LOCAL/config.local.json
 ```
 
-八个 MCP 工具包括 `list_chats`、`search_messages`、`refresh`、`export_conversation`、`status`、`get_messages`、`list_attachments` 和 `get_attachment`。默认导出只返回路径/计数；`include_text=true` 明确请求把正文交给客户端，上限 120000 字符并标记截断，完整内容始终在本地文件。**MCP 客户端若使用云端模型，工具返回的内容可能被该客户端发送给模型服务商**；请按你的隐私需求选择本地模型或仅使用 CLI。
+八个 MCP 工具包括 `list_chats`、`search_messages`、`refresh`、`export_conversation`、`status`、`get_messages`、`list_attachments` 和 `get_attachment`。`status` 会同时报告预期接口、每个分片的可见时间范围、缺失附件、未引用媒体和备份位置风险。默认导出只返回路径/计数；`include_text=true` 明确请求把正文交给客户端，上限 120000 字符并标记截断，完整内容始终在本地文件。**MCP 客户端若使用云端模型，工具返回的内容可能被该客户端发送给模型服务商**；请按你的隐私需求选择本地模型或仅使用 CLI。
 
 ## 兼容性与已知边界
 
@@ -139,6 +139,8 @@ codex mcp add wechat-export -- /ABSOLUTE/REPO/.venv/bin/python -m wechat_export.
 - 不自动下载云端历史，不保证已撤回、已删除或未同步内容可恢复。会话列表的计数为分片行数。导出按会话内的非零服务端 ID 去重，缺少可靠 ID 的行保留。
 - 全库搜索会解压全部消息；大账户可能较慢。损坏压缩数据会报错，不会悄悄变为空文本。
 - 首次真实使用须核对你所用微信版本、会话最后时间、消息数量和引用作者。空导出不等于未发生聊天；先看刷新状态和本地同步情况。
+- `status` 的 `coverage.shards` 标明 `snapshot`、`legacy_cache` 和 `unavailable`。搜索、导出和附件列表提供同步警告，看到 `partial` 时应保留覆盖限制。
+- `list_attachments` 和 `get_attachment` 的附件元数据包含 `status_reason`，说明附件是已归档、本地缓存、缺失、候选冲突还是需要按需同步。缺失原件不会被工具伪造或替换。
 - 仓库代码不发起网络请求；安装依赖和 MCP 客户端各有自己的网络行为。不要把本地输出添加进 Git，即使仓库是 private。
 
 来源与历史设计依据见 [PROVENANCE.md](PROVENANCE.md)。

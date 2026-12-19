@@ -55,7 +55,8 @@ class WorkflowTest(unittest.TestCase):
 
     def add_message(self, kind, content, stamp=None):
         with sqlite3.connect(self.cfg["decrypted"] / "message/message_1.db") as db:
-            db.execute(f"INSERT INTO [{table_name(self.chat)}] VALUES (?,?,?,?,?)", (3, kind, stamp if stamp is not None else self.stamp + 2, 2, content))
+            lid = db.execute(f"SELECT max(local_id)+1 FROM [{table_name(self.chat)}]").fetchone()[0]
+            db.execute(f"INSERT INTO [{table_name(self.chat)}] VALUES (?,?,?,?,?)", (lid, kind, stamp if stamp is not None else self.stamp + 2, 2, content))
 
     def test_cross_shard_search_and_export(self):
         store = Store(self.cfg)
@@ -128,23 +129,75 @@ class WorkflowTest(unittest.TestCase):
 
     def test_context_and_text_attachment(self):
         from fastmcp import Client
+        from wechat_export.archive import interface_report, status
         from wechat_export.mcp_server import build_server
         root = self.root / "files"
         root.mkdir()
         (root / "demo.txt").write_text("synthetic document")
         self.cfg["attachments"] = root
         self.add_message((6 << 32) | 49, "<msg><appmsg><title>demo.txt</title></appmsg></msg>")
+        self.add_message((6 << 32) | 49, "<msg><appmsg><title>missing.pdf</title></appmsg></msg>")
 
         async def call():
             async with Client(build_server(self.cfg)) as client:
                 res = await client.call_tool("list_attachments", {"chat": self.chat})
                 key = res.data["items"][0]["key"]
+                self.assertEqual(res.data["items"][0]["status_reason"], "来自本地微信文件缓存")
+                missing = next(item for item in res.data["items"] if item["status"] == "unavailable")
+                self.assertEqual(missing["reason"], "not_cached")
+                self.assertNotEqual(key, missing["key"])
+                detail = await client.call_tool("get_attachment", {"chat": self.chat, "key": missing["key"]})
+                self.assertIn("not_cached", detail.content[0].text)
                 result = await client.call_tool("get_attachment", {"chat": self.chat, "key": key,
                                                                    "include_content": True})
                 self.assertIn("synthetic document", result.content[0].text)
                 ctx = await client.call_tool("get_messages", {"chat": self.chat, "around": key, "context": 1})
-                self.assertEqual(len(ctx.data["messages"]), 2)
+                self.assertEqual(len(ctx.data["messages"]), 3)
         asyncio.run(call())
+        self.assertEqual(status(self.cfg)["interface"], interface_report())
+
+    def test_status_exposes_partial_snapshot_warning(self):
+        (self.cfg["decrypted"] / "refresh.json").write_text(json.dumps({"state": "partial"}))
+        from wechat_export.archive import status
+        report = status(self.cfg)
+        self.assertEqual(report["interface"]["expected_tool_count"], 8)
+        self.assertTrue(report["warnings"])
+
+    def test_empty_search_and_export_preserve_coverage_warning(self):
+        from fastmcp import Client
+        from wechat_export.mcp_server import build_server
+        (self.cfg["decrypted"] / "refresh.json").write_text(json.dumps({"state": "partial"}))
+        result = Store(self.cfg).export(self.chat, start="2025-01-05")
+        self.assertEqual(result["count"], 0)
+        self.assertIn("搜索无结果", Path(result["markdown"]).read_text())
+        self.assertTrue(json.loads(Path(result["json"]).read_text())["sync"]["warnings"])
+        config = self.root / "cli.json"
+        config.write_text(json.dumps({k: str(v) for k, v in self.cfg.items()}))
+        cli = subprocess.run([sys.executable, "-m", "wechat_export", "--config", str(config),
+                              "search", "notpresent"], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(cli.stdout), [])
+        self.assertIn("搜索无结果", cli.stderr)
+
+        async def run():
+            async with Client(build_server(self.cfg)) as client:
+                result = await client.call_tool("search_messages", {"keyword": "notpresent"})
+                self.assertEqual(result.structured_content["result"], [])
+                self.assertIn("搜索无结果", result.content[0].text)
+        asyncio.run(run())
+
+    def test_cli_can_reconnect_to_missing_read_tools(self):
+        config = self.root / "cli.json"
+        config.write_text(json.dumps({k: str(v) for k, v in self.cfg.items()}))
+        def call(*args):
+            cli = subprocess.run([sys.executable, "-m", "wechat_export", "--config", str(config), *args],
+                                 capture_output=True, text=True)
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            return json.loads(cli.stdout)
+        probe = call("doctor", "--mcp")["connection"]
+        self.assertTrue(probe["status_matches"])
+        self.assertEqual(len(probe["tools"]), 8)
+        data = call("read", "get_messages", json.dumps({"chat": self.chat}))
+        self.assertEqual(data["count"], 2)
 
     def test_failed_refresh_keeps_previous_snapshot(self):
         self.cfg["source"].mkdir()

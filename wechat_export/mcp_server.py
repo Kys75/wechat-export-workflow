@@ -1,12 +1,14 @@
 import argparse
+import asyncio
+import sys
 import tempfile
 from pathlib import Path
 
-from .archive import status as archive_status
+from .archive import EXPECTED_MCP_TOOLS, status as archive_status
 from .attachments import picture, preview
 from .config import load_config
 from .refresh import refresh as refresh_databases
-from .store import Store
+from .store import Store, attachment_status_reason
 
 
 def brief(row):
@@ -15,17 +17,19 @@ def brief(row):
 
 def build_server(cfg):
     from fastmcp import FastMCP
+    from fastmcp.tools.tool import ToolResult
     mcp = FastMCP("wechat-export")
 
     @mcp.tool
     def list_chats(keyword: str = "") -> list[dict]:
         """Identify the exact chat by name or alias. Check status before inferring freshness."""
         store = Store(cfg)
-        return [dict(row, sync_state=store.report.get("state", "snapshot")) for row in store.chats(keyword)]
+        return [dict(row, sync_state=store.report.get("state", "snapshot"),
+                     sync_warnings=store.report.get("warnings", [])) for row in store.chats(keyword)]
 
     @mcp.tool
     def status() -> dict:
-        """Report scoped archive counts, sync time and unavailable shards without message content."""
+        """Report counts, interface contract, coverage, media gaps and sync warnings."""
         return archive_status(cfg)
 
     @mcp.tool
@@ -38,8 +42,13 @@ def build_server(cfg):
                         sender: str = "", kind: str = "") -> list[dict]:
         """Decoded keyword search. Optionally filter by chat, time, sender identity and message kind."""
         store = Store(cfg)
-        return [dict(brief(r), sync_state=store.report.get("state", "snapshot"))
-                for r in store.search(keyword, limit, chat, start, end, sender, kind)]
+        hits = store.search(keyword, limit, chat, start, end, sender, kind)
+        if not hits and store.report["warnings"]:
+            # Keep the structured list empty. A warning must never look like a hit.
+            return ToolResult(content="0 results. " + " ".join(store.report["warnings"]),
+                              structured_content={"result": []}, meta={"sync": store.report})
+        return [dict(brief(r), sync_state=store.report["state"], sync_warnings=store.report["warnings"])
+                for r in hits]
 
     @mcp.tool
     def get_messages(chat: str, start: str = "", end: str = "", limit: int = 50, sender: str = "",
@@ -89,14 +98,20 @@ def build_server(cfg):
             if len(matches) != 1:
                 raise ValueError("Use a unique attachment role from list_attachments")
             a = matches[0]
+            result = {k: a[k] for k in ("role", "status", "reason", "status_reason", "last_checked") if k in a}
+            result["sync"] = store.report
             if a["status"] not in ("stored", "local"):
-                return {"role": role, "status": a["status"]}
-            path = store.file_path(row, a)
+                return result
+            try:
+                path = store.file_path(row, a)
+            except (ValueError, OSError):
+                return dict(result, status="invalid", reason="invalid", status_reason=attachment_status_reason("invalid"))
             if include_content and role in ("image", "thumb"):
                 return picture(path)
             if store.temporary:
-                return {"role": role, "status": "use media export for the local file"}
-            result = {"role": role, "status": a["status"], "path": str(path)}
+                status = "use media export for the local file"
+                return dict(result, status=status, reason=status, status_reason=attachment_status_reason(status))
+            result["path"] = str(path)
             if include_content and role == "file":
                 result.update(preview(path, offset))
             return result
@@ -116,11 +131,21 @@ def build_server(cfg):
     return mcp
 
 
+async def checked_server(cfg):
+    for _ in range(2):
+        server = build_server(cfg)
+        missing = set(EXPECTED_MCP_TOOLS) - set(await server.get_tools())
+        if not missing:
+            return server
+        print("Incomplete MCP catalog: " + ", ".join(sorted(missing)), file=sys.stderr)
+    raise RuntimeError("MCP catalog incomplete after reload. Check the installed version.")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     args = parser.parse_args()
-    build_server(load_config(args.config)).run(transport="stdio", show_banner=False)
+    asyncio.run(checked_server(load_config(args.config))).run(transport="stdio", show_banner=False)
 
 
 if __name__ == "__main__":
